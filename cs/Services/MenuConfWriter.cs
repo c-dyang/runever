@@ -78,6 +78,19 @@ namespace RunEverCs.Services
     ///   ⑤ 动作类型必须是 <see cref="ActionType"/> 的 7 个之一；分组类型同理
     ///   ⑥ 同一菜单（同一分组）内条目 ID 唯一
     ///   ⑦ 分组名不许为空（空名序列化出来 `!   always` 会被解析器读成"分组名=always"⇒ 写坏文件）
+    ///   ⑧ 分组名不许含空白（含首尾）—— 解析器 `ParseGroupLine` 按空白切词，名字会被切成两段、
+    ///      第二段当类型 ⇒ `FormatException: 未知分组类型`
+    ///   ⑨ 标题不许以 `#` / `;` / `!` 开头 —— 解析器 `ParseText` 按**行首字符**判注释/分组行
+    ///      （`#`/`;` 让条目整条消失，`!` 让整份文件解析抛异常）
+    ///   ⑩ 标题不许含 `|` —— 解析器 `ParseItemLine` 把**第一个** `|` 当标题/动作分隔符 ⇒ 标题截断、动作粘连
+    ///   ⑪ group 条目的标题不许为空 —— 序列化出来只剩一行缩进，`ParseText` 把它当空行跳过 ⇒ 条目消失
+    ///
+    /// ★ ⑧–⑪ 的修法 = **方案 A：写侧校验 + 明确报错，格式与读侧零改动**。
+    ///   理由（决策记录）：menus.conf 历史文件里这些字符本来就被当分隔符，且解析器**永远读不出**
+    ///   "标题以 # 开头 / 标题含 | / group 空标题"这三种形态 ⇒ 只有用户在编辑器里新敲出来才会出现。
+    ///   在写侧拒绝，既不改变任何历史文件的读行为，也不用发明转义语法（方案 B 要两端同步改、
+    ///   还要处理转义字符自身的二义性，收益与风险不成比例）。代价是用户被挡一下，但报错带
+    ///   行号 + 条目名 + 原因（见 <see cref="MenuStructureIssue.Where"/>），改得动。
     ///
     /// ★ 关于"ID 唯一"的口径（判断权，已在 RESULT.md 说明）：
     ///   menus.conf **没有显式 ID 字段**，运行期命令 ID 由 MenuBuilder 按序分配；
@@ -99,6 +112,10 @@ namespace RunEverCs.Services
         public const string BadGroupType = "BAD_GROUP_TYPE";
         public const string DuplicateId = "DUPLICATE_ID";
         public const string EmptyGroupName = "EMPTY_GROUP_NAME";
+        public const string GroupNameWhitespace = "GROUP_NAME_WHITESPACE";
+        public const string TitleLeadSymbol = "TITLE_LEAD_SYMBOL";
+        public const string TitleHasPipe = "TITLE_HAS_PIPE";
+        public const string EmptyGroupTitle = "EMPTY_GROUP_TITLE";
         public const string NullItem = "NULL_ITEM";
 
         /// <summary>
@@ -132,7 +149,8 @@ namespace RunEverCs.Services
                     continue;
                 }
 
-                string gname = (g.Name ?? "").Trim();
+                string rawGname = g.Name ?? "";
+                string gname = rawGname.Trim(' ', '\t');
                 if (gname.Length == 0)
                 {
                     issues.Add(new MenuStructureIssue
@@ -146,14 +164,16 @@ namespace RunEverCs.Services
                         LineNo = groupLine
                     });
                 }
-                else if (gname.IndexOf(' ') >= 0 || gname.IndexOf('\t') >= 0)
+                else if (rawGname.IndexOf(' ') >= 0 || rawGname.IndexOf('\t') >= 0)
                 {
-                    // 分组名里有空白 ⇒ 解析器按空白切分 ⇒ 第二个词会被当成"类型"
+                    // 分组名里有空白（含首尾）⇒ 解析器按空白切分 ⇒ 第二个词会被当成"类型"
+                    // ★ 必须查**原串**：首尾空格被 Trim 后看似无害，但 FormatGroup 原样拼出去，
+                    //   解析回来的名字已被切掉首尾 ⇒ 往返对不上（VerifyTmp 会以"分组名对不上"拒绝）
                     issues.Add(new MenuStructureIssue
                     {
-                        Code = EmptyGroupName,
-                        Reason = "分组名里有空格/制表符 —— 解析器按空白切分，第 1 个词才是分组名，"
-                            + "后面的会被当成类型或关键词（写出去就改不回来）",
+                        Code = GroupNameWhitespace,
+                        Reason = "分组名里有空格/制表符（含首尾）—— 解析器按空白切分，第 1 个词才是分组名，"
+                            + "后面的会被当成类型或关键词（写出去就改不回来）；请用下划线或去掉空白",
                         GroupIndex = gi,
                         GroupName = g.Name,
                         LineNo = groupLine
@@ -273,6 +293,36 @@ namespace RunEverCs.Services
                                 "是分割线（---）却带着 " + string.Join(" / ", extra.ToArray())
                                 + " —— 保存时这些字段会被丢弃，只留一行 ---");
                         }
+                    }
+
+                    // ⑨⑩ 标题写出去会被**读侧**吃掉 / 截断（方案 A：写侧拒绝，读侧零改动）
+                    //   判的是"序列化后落在那一行行首的那个字符" ⇒ 与解析器同为 Trim 之后的串。
+                    string title = (it.Title ?? "").Trim(' ', '\t');
+                    if (!it.IsSeparator && title.Length > 0)
+                    {
+                        char lead = title[0];
+                        if (lead == '#' || lead == ';' || lead == '!')
+                        {
+                            Add(issues, TitleLeadSymbol, it, gi, g.Name, i, lineNo,
+                                "标题以「" + lead + "」开头 —— 解析器按行首字符判行："
+                                + (lead == '!' ? "「!」会被当成分组行，整份配置解析直接抛错"
+                                              : "「" + lead + "」会被当成注释，这一条保存后消失")
+                                + "；请换个开头字符（例如全角「＃」或加一个前缀字）");
+                        }
+                        if (title.IndexOf('|') >= 0)
+                        {
+                            Add(issues, TitleHasPipe, it, gi, g.Name, i, lineNo,
+                                "标题里有「|」—— 解析器把**第一个** | 当标题/动作分隔符，"
+                                + "保存后标题会被截断、后半段粘进动作；请改成全角「｜」或删掉");
+                        }
+                    }
+
+                    // ⑪ group 条目标题为空 ⇒ 序列化只剩一行缩进 ⇒ 解析器当空行跳过 ⇒ 条目消失
+                    if (!it.IsSeparator && it.Type == ActionType.Group && title.Length == 0)
+                    {
+                        Add(issues, EmptyGroupTitle, it, gi, g.Name, i, lineNo,
+                            "是 group 条目（子菜单标题）但标题是空的 —— 写出去只剩一行缩进，"
+                            + "解析器按空行跳过，这一条连同它下面的子菜单整棵消失；请填一个标题");
                     }
 
                     // ⑥ 同一菜单内条目 ID 唯一（身份键 = 标题+快捷键+动作+flag+目标）
@@ -440,7 +490,9 @@ namespace RunEverCs.Services
 
         /// <summary>单分组 → 一行文本（`! 名称  类型  [关键词...]`）。
         /// ★ 唯一实现：整份重写（<see cref="Serialize"/>）与窄写回（分组行真的改了才重写）
-        ///   共用这一份，免得两条路径的格式漂移。</summary>
+        ///   共用这一份，免得两条路径的格式漂移。
+        /// ★ 这里**不做任何转义**（方案 A，见 <see cref="MenuStructureValidator"/> ⑧）：
+        ///   分组名含空白由写盘前的结构校验拦下 ⇒ 到这一步的名字一定可安全原样拼接。</summary>
         public static string FormatGroup(MenuGroup g)
         {
             if (g == null) return "";
@@ -449,7 +501,10 @@ namespace RunEverCs.Services
             return "! " + g.Name + "  " + MenuGroup.TypeToString(g.Type) + kw;
         }
 
-        /// <summary>单条目 → 一行文本（缩进按 Level）。</summary>
+        /// <summary>单条目 → 一行文本（缩进按 Level）。
+        /// ★ 与 <see cref="FormatGroup"/> 同口径：**不转义**。标题的 `#;!` / `|`、group 空标题
+        ///   都在写盘前被结构校验拒绝（方案 A，见 <see cref="MenuStructureValidator"/> ⑨–⑪），
+        ///   所以拼到这里的标题一定是读侧能原样读回来的形态。</summary>
         public static string FormatItem(MenuItem it)
         {
             var sb = new StringBuilder();

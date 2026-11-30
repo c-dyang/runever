@@ -294,6 +294,131 @@ namespace RunEverCs
                     try { File.Delete(sepConf); } catch { }
                 }
 
+                // ---- 11. 写侧安全闸（2026-11-30 修 4 条：标题 #;/! · 分组名空白 · 标题 | · group 空标题）----
+                //    口径 = 方案 A：**不改格式**，写盘前的结构校验拒绝保存并给出可读原因。
+                //    每条都实测三样：①序列化出来长什么样（危害证据）②校验问题的码
+                //    ③Save 必须返回 false 且**一个字节都没落盘**。
+                sb.AppendLine();
+                sb.AppendLine("--- 写侧安全闸（方案 A：写侧校验拒绝，格式与读侧零改动）---");
+                {
+                    string safetyDir = Path.Combine(Path.GetDirectoryName(outFile), "writer-safety");
+                    if (Directory.Exists(safetyDir)) Directory.Delete(safetyDir, true);
+                    Directory.CreateDirectory(safetyDir);
+
+                    // 单个条目组（run 有目标 ⇒ 不触发"空目标"等其它问题，只留被测这一条）
+                    Func<string, List<MenuGroup>> oneItem = (title) =>
+                    {
+                        var g = new MenuGroup { Name = "闸", Type = GroupType.Always };
+                        g.Items.Add(new MenuItem
+                        {
+                            Title = title, Type = ActionType.Run, Target = "x.exe", Level = 0
+                        });
+                        return new List<MenuGroup> { g };
+                    };
+
+                    Action<string, List<MenuGroup>, string> gate = (label, groups, expectCode) =>
+                    {
+                        // 证据①：不做校验时写出来的是什么（危害形态）—— 直接取写侧同一个函数
+                        string body = "";
+                        if (groups != null && groups.Count > 0 && groups[0] != null)
+                        {
+                            body = MenuConfWriter.FormatGroup(groups[0]);
+                            foreach (var it in groups[0].Items)
+                                if (it != null) body += "  ⏎  " + MenuConfWriter.FormatItem(it);
+                        }
+
+                        var issues = MenuConfWriter.Validate(groups);
+                        bool hasCode = false;
+                        string codes = "";
+                        foreach (var iss in issues)
+                        {
+                            if (codes.Length > 0) codes += ",";
+                            codes += iss.Code;
+                            if (iss.Code == expectCode) hasCode = true;
+                        }
+
+                        chk(hasCode, label + " ⇒ 校验命中 " + expectCode + "（实际码: " + codes + "）", codes);
+                        sb.AppendLine("     序列化形态: 「" + body.Replace(" ", "·") + "」");
+
+                        // 证据②：**绕过闸**把上面这条直接写盘，读回来会怎样（危害实测）
+                        {
+                            string hc = Path.Combine(safetyDir, "hazard-" + expectCode + ".conf");
+                            string hText = MenuConfWriter.FormatGroup(groups[0]) + "\n";
+                            foreach (var it in groups[0].Items)
+                                if (it != null) hText += MenuConfWriter.FormatItem(it) + "\n";
+                            File.WriteAllText(hc, hText, new UTF8Encoding(false));
+                            string hazard;
+                            try
+                            {
+                                var hp = new ConfParser(hc);
+                                hp.Parse();
+                                int hn = 0;
+                                string firstTitle = "-";
+                                foreach (var hg in hp.Groups)
+                                    foreach (var hit in hg.Items)
+                                    {
+                                        if (hn == 0) firstTitle = "[" + hit.Title + "]";
+                                        hn++;
+                                    }
+                                hazard = "回读 " + hp.Groups.Count + " 组 / " + hn + " 条，首条标题=" + firstTitle
+                                    + "（模型 " + groups[0].Items.Count + " 条）";
+                            }
+                            catch (Exception hex)
+                            {
+                                hazard = "回读抛 " + hex.GetType().Name + ": " + hex.Message;
+                            }
+                            sb.AppendLine("     不给闸直接写盘 ⇒ " + hazard);
+                            try { File.Delete(hc); } catch { }
+                        }
+
+                        // 证据③：Save 必须拒绝且不写盘
+                        string pConf = Path.Combine(safetyDir, expectCode + ".conf");
+                        if (File.Exists(pConf)) File.Delete(pConf);
+                        string pMsg;
+                        List<MenuStructureIssue> got;
+                        bool pOk = new MenuConfWriter(pConf).Save(groups, out pMsg, out got);
+                        chk(!pOk && !File.Exists(pConf),
+                            label + " ⇒ Save 被拒且无落盘",
+                            "ok=" + pOk + " file=" + File.Exists(pConf) + " msg=" + pMsg.Replace("\n", "  |  "));
+                        if (got.Count > 0) sb.AppendLine("     报错原文: " + got[0].Where);
+                    };
+
+                    gate("mid1 标题以 # 开头", oneItem("#tag"), MenuStructureValidator.TitleLeadSymbol);
+                    gate("mid1 标题以 ; 开头", oneItem(";tag"), MenuStructureValidator.TitleLeadSymbol);
+                    gate("mid1 标题以 ! 开头", oneItem("!tag"), MenuStructureValidator.TitleLeadSymbol);
+
+                    {
+                        var g = new MenuGroup { Name = "my group", Type = GroupType.Folder };
+                        g.Items.Add(new MenuItem { Title = "普通", Type = ActionType.Run, Target = "x.exe", Level = 0 });
+                        gate("mid2 分组名含空格", new List<MenuGroup> { g },
+                            MenuStructureValidator.GroupNameWhitespace);
+                    }
+
+                    gate("low3 标题含 |", oneItem("a|b"), MenuStructureValidator.TitleHasPipe);
+
+                    {
+                        var g = new MenuGroup { Name = "闸", Type = GroupType.Always };
+                        g.Items.Add(new MenuItem { Title = "", Type = ActionType.Group, Level = 0 });
+                        g.Items.Add(new MenuItem { Title = "子", Type = ActionType.Run, Target = "x.exe", Level = 1 });
+                        gate("low4 group 空标题", new List<MenuGroup> { g },
+                            MenuStructureValidator.EmptyGroupTitle);
+                    }
+
+                    // 反证：正常标题不受影响（闸不能把合法配置一起挡了）
+                    {
+                        string vConf = Path.Combine(safetyDir, "valid.conf");
+                        string vMsg;
+                        bool vOk = new MenuConfWriter(vConf).Save(oneItem("普通条目"), out vMsg);
+                        chk(vOk && File.Exists(vConf), "反证：正常标题仍可保存（闸不过度拦截）", vMsg);
+
+                        // 旧文件回归的读数（与改前基线对照的原始数字，比对写进 VERIFY）
+                        int hi = 0;
+                        foreach (var g in p1.Groups) hi += g.Items.Count;
+                        sb.AppendLine("  [INFO] 历史配置解析 = 分组 " + p1.Groups.Count + " / 条目 " + hi
+                            + "（改前基线：12 / 38）");
+                    }
+                }
+
                 // ---- 清理测试目录 ----
                 try { Directory.Delete(workDir, true); } catch { }
 

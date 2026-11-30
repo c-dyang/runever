@@ -683,13 +683,16 @@ namespace RunEverCs
                     }
 
                     // ---- 夹具④ 原子写失败模拟：结构合法但写出去读不回来 ----
-                    //   标题里带 `|` ⇒ 序列化后那个 `|` 会被解析器当"标题/动作分隔符"，
-                    //   回读出来的标题就变了 ⇒ 必须**删 tmp、保留原文件**、报错，而不是覆盖。
+                    //   标题末尾带空格 ⇒ 序列化后读侧 `Trim` 会把它切掉，回读标题就变了
+                    //   ⇒ 必须**删 tmp、保留原文件**、报错，而不是覆盖。
+                    //   ★ 2026-11-30：原先用"标题带 `|`"当夹具 —— 那个形态现在在**写盘前**就被
+                    //     结构校验（TITLE_HAS_PIPE）拒绝了，走不到回读校验这一步；改用
+                    //     "尾随空格"（写前校验不管、回读必变形）继续覆盖同一条原子写回退路径。
                     {
                         var p = ParseAgain(gateConf);
                         p.Groups[0].Items.Add(new MItem
                         {
-                            Title = "zz-带竖线的标题|后半截",
+                            Title = "zz-带尾随空格的标题   ",
                             Type = ActionType.Run,
                             Target = "x.exe",
                             Level = p.Groups[0].Items.Count > 0 ? p.Groups[0].Items[0].Level : 1
